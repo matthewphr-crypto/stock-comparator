@@ -1,3 +1,13 @@
+"""Intraday Stock Comparator - Streamlit app (v2).
+
+Compares up to 8 tickers on momentum, same-time-of-day volume, pre-market
+activity, support/resistance and fundamentals, and ranks them with a
+configurable "bounce score". Includes a backtest of that score, watchlists,
+alerts and optional auto-refresh.
+
+Educational tool only - not financial advice.
+"""
+
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
