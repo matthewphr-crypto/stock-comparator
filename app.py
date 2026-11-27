@@ -1,4 +1,4 @@
-"""Intraday Stock Comparator - Streamlit app (v2).
+"""Intraday Stock Comparator - Streamlit app (v3).
 
 Compares up to 8 tickers on momentum, same-time-of-day volume, pre-market
 activity, support/resistance and fundamentals, and ranks them with a
@@ -11,7 +11,7 @@ Educational tool only - not financial advice.
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -25,6 +25,8 @@ MAX_TICKERS = 8
 ET = ZoneInfo("America/New_York")
 PRE_START, REG_START, REG_END, POST_END = 4 * 60, 9 * 60 + 30, 16 * 60, 20 * 60  # minutes of day, ET
 TICKER_RE = re.compile(r"^[A-Z0-9^][A-Z0-9.\-=^]{0,11}$")
+
+APP_VERSION = "v3 - Nov 27, quote fallback"
 
 st.set_page_config(page_title="Intraday Stock Comparator", page_icon="📈", layout="wide")
 
@@ -102,6 +104,26 @@ def load_prices(ticker: str):
     daily = t.history(period="6mo", interval="1d")
     m5 = t.history(period="1mo", interval="5m", prepost=True)
     m1 = t.history(period="2d", interval="1m", prepost=True)
+
+    # Yahoo's "last N days" ranges can miss today's pre-market. If the newest bar is
+    # older than today on a weekday, ask again with explicit dates.
+    now = datetime.now(ET)
+    if now.weekday() < 5 and now.hour >= 4:
+        def newest(df):
+            d = to_et(df)
+            return None if d is None or d.empty else d.index[-1].date()
+        end = now.date() + timedelta(days=1)
+        try:
+            if (newest(m1) or datetime.min.date()) < now.date():
+                m1b = t.history(start=now.date() - timedelta(days=3), end=end, interval="1m", prepost=True)
+                if m1b is not None and not m1b.empty:
+                    m1 = m1b
+            if (newest(m5) or datetime.min.date()) < now.date():
+                m5b = t.history(start=now.date() - timedelta(days=30), end=end, interval="5m", prepost=True)
+                if m5b is not None and not m5b.empty:
+                    m5 = m5b
+        except Exception:
+            pass
     return daily, m5, m1
 
 
@@ -222,7 +244,7 @@ def same_time_rel_volume(bars, latest, lookback: int = 20, min_days: int = 5) ->
     return float(today["Volume"].sum() / avg) if avg > 0 else np.nan
 
 
-def compute_metrics(ticker: str, daily, m5, m1, now=None):
+def compute_metrics(ticker: str, daily, m5, m1, now=None, quote=None):
     """Raw metrics for one ticker. Returns None if there isn't enough data."""
     now = now or datetime.now(ET)
     daily, m5, m1 = to_et(daily), to_et(m5), to_et(m1)
@@ -240,13 +262,28 @@ def compute_metrics(ticker: str, daily, m5, m1, now=None):
     else:
         latest = daily.index[-1].date()
 
+    # If Yahoo's quote has a pre-market price from a later date than any bar we have,
+    # treat that date as "today" and use the quote for the price.
+    q_override = None
+    try:
+        pp, pt = (quote or {}).get("preMarketPrice"), (quote or {}).get("preMarketTime")
+        if pp and pt:
+            ptime = datetime.fromtimestamp(float(pt), ET)
+            if ptime.date() > latest:
+                q_override = (float(pp), ptime)
+                latest = ptime.date()
+    except Exception:
+        q_override = None
+
     ddates = np.array(daily.index.date)
     prior = daily[ddates < latest]
     if len(prior) < 20:
         return None
     prev_close = prior["Close"].iloc[-1]
 
-    if has_m1:
+    if q_override:
+        price, last_bar = q_override
+    elif has_m1:
         price, last_bar = m1["Close"].iloc[-1], m1.index[-1]
     elif has_m5:
         price, last_bar = m5["Close"].iloc[-1], m5.index[-1]
@@ -376,6 +413,7 @@ def compute_metrics(ticker: str, daily, m5, m1, now=None):
         "SMA 20": sma20,
         "SMA 50": sma50,
         "_last_bar": last_bar,
+        "_from_quote": q_override is not None,
         "_d_last": daily.index[-1],
         "_m5_last": m5.index[-1] if has_m5 else None,
         "_m1_n": len(m1) if has_m1 else 0,
@@ -422,10 +460,11 @@ def fetch_one(ticker: str):
     """Fetch + compute for one ticker. Returns (metrics|None, fundamentals, daily, error)."""
     try:
         daily, m5, m1 = load_prices(ticker)
-        metrics = compute_metrics(ticker, daily, m5, m1)
+        quote = _safe(load_quote, ticker) or {}
+        metrics = compute_metrics(ticker, daily, m5, m1, quote=quote)
         if metrics is None:
             return None, {}, None, "Not enough price history (need 20+ daily bars)."
-        metrics = apply_quote(metrics, _safe(load_quote, ticker) or {}, datetime.now(ET))
+        metrics = apply_quote(metrics, quote, datetime.now(ET))
         return metrics, load_fundamentals(ticker), to_et(daily), None
     except Exception as e:  # network / bad ticker
         return None, {}, None, str(e)
@@ -720,6 +759,10 @@ def render_results():
     else:
         st.info(f"**{session}** · no intraday bars were returned, so prices come from daily data.")
 
+    if df["_from_quote"].any():
+        st.info("Prices are from Yahoo's live pre-market quote because its minute bars haven't updated for "
+                "today. Volume, RSI and levels come from earlier sessions, and today's volume shows as n/a.")
+
     # --- Alerts ---
     if alerts_on:
         hits = evaluate_alerts(df, alert_rules)
@@ -873,7 +916,8 @@ def render_results():
     st.download_button("⬇️ Download results (CSV)",
                        df.drop(columns=[c for c in df.columns if c.startswith("_")]).to_csv(index=False).encode(),
                        file_name=f"comparison_{state['time']:%Y%m%d_%H%M}.csv", mime="text/csv")
-    st.caption(f"Data fetched {state['time']:%Y-%m-%d %H:%M} ET. Prices from Yahoo Finance may be delayed.")
+    st.caption(f"Data fetched {state['time']:%Y-%m-%d %H:%M} ET. Prices from Yahoo Finance may be delayed. "
+               f"App version: {APP_VERSION}")
 
 
 st.fragment(run_every=60 if auto_refresh else None)(render_results)()
