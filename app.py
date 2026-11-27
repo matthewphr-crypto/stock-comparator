@@ -1,22 +1,88 @@
-"""Intraday Stock Comparator - Streamlit app.
+"""Intraday Stock Comparator - Streamlit app (v2).
 
-Compares up to 8 tickers on momentum, volume, support/resistance and
-fundamentals, and ranks them with a configurable "bounce score".
+Compares up to 8 tickers on momentum, same-time-of-day volume, pre-market
+activity, support/resistance and fundamentals, and ranks them with a
+configurable "bounce score". Includes a backtest of that score, watchlists,
+alerts and optional auto-refresh.
+
 Educational tool only - not financial advice.
 """
 
+import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 import yfinance as yf
 
 MAX_TICKERS = 8
+ET = ZoneInfo("America/New_York")
+PRE_START, REG_START, REG_END, POST_END = 4 * 60, 9 * 60 + 30, 16 * 60, 20 * 60  # minutes of day, ET
+TICKER_RE = re.compile(r"^[A-Z0-9^][A-Z0-9.\-=^]{0,11}$")
 
 st.set_page_config(page_title="Intraday Stock Comparator", page_icon="📈", layout="wide")
+
+
+# ----------------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------------
+def parse_tickers(text: str) -> list:
+    raw = re.split(r"[,;\s]+", str(text).upper())
+    return list(dict.fromkeys(t for t in raw if TICKER_RE.match(t)))
+
+
+def to_et(df):
+    """Clean a price frame and put its index in US/Eastern time."""
+    if df is None or df.empty:
+        return df
+    df = df.dropna(subset=["Close"]).copy()
+    if df.empty:
+        return df
+    idx = df.index
+    df.index = idx.tz_localize(ET) if idx.tz is None else idx.tz_convert(ET)
+    return df
+
+
+def minutes_of_day(idx) -> np.ndarray:
+    return (idx.hour * 60 + idx.minute).to_numpy()
+
+
+def complete_bars(df, bar_minutes: int, now):
+    """Drop the newest bar if it is still forming."""
+    if df is None or df.empty:
+        return df
+    return df[df.index + pd.Timedelta(minutes=bar_minutes) <= now]
+
+
+def market_session(now=None) -> str:
+    """Clock-based US session label (does not know about holidays)."""
+    now = now or datetime.now(ET)
+    if now.weekday() >= 5:
+        return "Closed (weekend)"
+    m = now.hour * 60 + now.minute
+    if PRE_START <= m < REG_START:
+        return "Pre-market"
+    if REG_START <= m < REG_END:
+        return "Open"
+    if REG_END <= m < POST_END:
+        return "After-hours"
+    return "Closed"
+
+
+def fmt_age(minutes: float) -> str:
+    if minutes < 1:
+        return "just now"
+    if minutes < 90:
+        return f"{minutes:.0f} min ago"
+    if minutes < 48 * 60:
+        return f"{minutes / 60:.1f} h ago"
+    return f"{minutes / 1440:.0f} days ago"
 
 
 # ----------------------------------------------------------------------------
@@ -24,12 +90,18 @@ st.set_page_config(page_title="Intraday Stock Comparator", page_icon="📈", lay
 # ----------------------------------------------------------------------------
 @st.cache_data(ttl=60, show_spinner=False)
 def load_prices(ticker: str):
-    """Daily (6mo), 5-minute (5d) and 1-minute (1d) bars for one ticker."""
+    """Daily (6mo), 5-minute incl. extended hours (1mo) and 1-minute (2d) bars."""
     t = yf.Ticker(ticker)
     daily = t.history(period="6mo", interval="1d")
-    m5 = t.history(period="5d", interval="5m")
-    m1 = t.history(period="1d", interval="1m")
+    m5 = t.history(period="1mo", interval="5m", prepost=True)
+    m1 = t.history(period="2d", interval="1m", prepost=True)
     return daily, m5, m1
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_long_daily(ticker: str):
+    """Two years of daily bars, used only by the backtest."""
+    return yf.Ticker(ticker).history(period="2y", interval="1d")
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -54,8 +126,7 @@ def load_fundamentals(ticker: str) -> dict:
         if short_pct is not None:
             out["Short Interest %"] = round(short_pct * 100, 1)
 
-        # News: yfinance has changed its schema, so handle both shapes.
-        try:
+        try:  # yfinance has changed its news schema, so handle both shapes
             titles = []
             for n in (t.news or [])[:3]:
                 title = n.get("title") or (n.get("content") or {}).get("title")
@@ -66,7 +137,6 @@ def load_fundamentals(ticker: str) -> dict:
         except Exception:
             pass
 
-        # Next earnings date: calendar first, then info timestamp.
         try:
             cal = t.calendar
             dates = cal.get("Earnings Date") if isinstance(cal, dict) else None
@@ -79,7 +149,6 @@ def load_fundamentals(ticker: str) -> dict:
             if isinstance(ts, (int, float)):
                 out["Earnings Date"] = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
 
-        # Put/call by volume for the nearest expiry only.
         try:
             exp = t.options
             if exp:
@@ -113,53 +182,132 @@ def rsi_wilder(close: pd.Series, period: int = 14) -> float:
     return 100 - 100 / (1 + last_gain / last_loss)
 
 
-def compute_metrics(ticker: str, daily: pd.DataFrame, m5: pd.DataFrame, m1: pd.DataFrame):
+def same_time_rel_volume(bars, latest, lookback: int = 20, min_days: int = 5) -> float:
+    """Volume so far on the latest date vs. the average volume at the same
+    time of day over previous days. Fair at any hour, unlike full-day averages."""
+    if bars is None or bars.empty:
+        return np.nan
+    dates = np.array(bars.index.date)
+    today = bars[dates == latest]
+    if today.empty:
+        return np.nan
+    cutoff = int(today.index[-1].hour * 60 + today.index[-1].minute)
+    prior = bars[dates < latest]
+    if prior.empty:
+        return np.nan
+    prior = prior[minutes_of_day(prior.index) <= cutoff]
+    per_day = prior.groupby(prior.index.date)["Volume"].sum().tail(lookback)
+    if len(per_day) < min_days:
+        return np.nan
+    avg = per_day.mean()
+    return float(today["Volume"].sum() / avg) if avg > 0 else np.nan
+
+
+def compute_metrics(ticker: str, daily, m5, m1, now=None):
     """Raw metrics for one ticker. Returns None if there isn't enough data."""
+    now = now or datetime.now(ET)
+    daily, m5, m1 = to_et(daily), to_et(m5), to_et(m1)
     if daily is None or daily.empty or len(daily) < 21:
         return None
 
-    close = daily["Close"]
-    prev_close = close.iloc[-2]
+    has_m1 = m1 is not None and not m1.empty
+    has_m5 = m5 is not None and not m5.empty
 
-    # Use the latest 1-minute close as the live price when available.
-    price = m1["Close"].iloc[-1] if m1 is not None and not m1.empty else close.iloc[-1]
+    # The most recent trading date we have any data for (may be a pre-market morning).
+    if has_m1:
+        latest = m1.index[-1].date()
+    elif has_m5:
+        latest = m5.index[-1].date()
+    else:
+        latest = daily.index[-1].date()
+
+    ddates = np.array(daily.index.date)
+    prior = daily[ddates < latest]
+    if len(prior) < 20:
+        return None
+    prev_close = prior["Close"].iloc[-1]
+
+    if has_m1:
+        price, last_bar = m1["Close"].iloc[-1], m1.index[-1]
+    elif has_m5:
+        price, last_bar = m5["Close"].iloc[-1], m5.index[-1]
+    else:
+        price, last_bar = daily["Close"].iloc[-1], None
     day_pct = (price - prev_close) / prev_close * 100
 
-    # Daily-volume ratio. Note: today's bar is partial during market hours.
-    avg_vol_20 = daily["Volume"].iloc[-21:-1].mean()
-    rel_vol = daily["Volume"].iloc[-1] / avg_vol_20 if avg_vol_20 > 0 else 0.0
-
-    five_d_pct = (price - close.iloc[-6]) / close.iloc[-6] * 100 if len(close) > 5 else 0.0
-    high_20 = daily["High"].tail(20).max()
+    five_d_pct = (price - prior["Close"].iloc[-5]) / prior["Close"].iloc[-5] * 100
+    high_20 = max(daily["High"].tail(20).max(), price)
     off_high_pct = (high_20 - price) / high_20 * 100
 
-    # 1-minute volume: use the last *completed* bar vs the session average,
-    # because the newest bar is still filling in.
-    vol_1m, rel_1m, vwap_intraday = None, None, None
-    if m1 is not None and len(m1) > 2:
-        done = m1["Volume"].iloc[:-1]
-        vol_1m = int(done.iloc[-1])
-        rel_1m = round(done.iloc[-1] / done.mean(), 2) if done.mean() > 0 else 0.0
-        typical = (m1["High"] + m1["Low"] + m1["Close"]) / 3
-        if m1["Volume"].sum() > 0:
-            vwap_intraday = float((typical * m1["Volume"]).sum() / m1["Volume"].sum())
+    # --- Volume: three bases, best one available is used for the score ------
+    avg_vol_20 = prior["Volume"].tail(20).mean()
+    today_row = daily[ddates == latest]
+    rv_daily = (today_row["Volume"].iloc[-1] / avg_vol_20
+                if len(today_row) and avg_vol_20 > 0 else np.nan)
+
+    reg5 = pre5 = None
+    if has_m5:
+        mins5 = minutes_of_day(m5.index)
+        reg5 = m5[(mins5 >= REG_START) & (mins5 < REG_END)]
+        pre5 = m5[(mins5 >= PRE_START) & (mins5 < REG_START)]
+    rv_tod = same_time_rel_volume(complete_bars(reg5, 5, now), latest)
+
+    # --- Pre-market (latest date) -----------------------------------------
+    pm_last = pm_pct = pm_vol = pm_high = pm_low = np.nan
+    pm_rv = np.nan
+    pre_c = complete_bars(pre5, 5, now)
+    if pre_c is not None and not pre_c.empty:
+        today_pre = pre_c[np.array(pre_c.index.date) == latest]
+        if not today_pre.empty:
+            pm_last = float(today_pre["Close"].iloc[-1])
+            pm_pct = (pm_last - prev_close) / prev_close * 100
+            pm_vol = float(today_pre["Volume"].sum())
+            pm_high = float(today_pre["High"].max())
+            pm_low = float(today_pre["Low"].min())
+            pm_rv = same_time_rel_volume(pre_c, latest)
+
+    if pd.notna(rv_tod):
+        rel_vol, basis = rv_tod, "Same-time"
+    elif pd.notna(pm_rv):
+        rel_vol, basis = pm_rv, "Pre-market"
+    elif pd.notna(rv_daily):
+        rel_vol, basis = rv_daily, "Daily"
+    else:
+        rel_vol, basis = 0.0, "n/a"
+
+    # --- 1-minute volume and intraday VWAP ---------------------------------
+    vol_1m = rel_1m = vwap_today = None
+    if has_m1:
+        d1 = np.array(m1.index.date)
+        mins1 = minutes_of_day(m1.index)
+        reg1 = m1[(d1 == latest) & (mins1 >= REG_START) & (mins1 < REG_END)]
+        pre1 = m1[(d1 == latest) & (mins1 >= PRE_START) & (mins1 < REG_START)]
+        bars = reg1 if len(reg1) > 2 else pre1
+        if len(bars) > 2:
+            done = bars["Volume"].iloc[:-1]  # newest bar is still filling in
+            vol_1m = int(done.iloc[-1])
+            rel_1m = round(done.iloc[-1] / done.mean(), 2) if done.mean() > 0 else 0.0
+        if len(reg1) and reg1["Volume"].sum() > 0:
+            typical = (reg1["High"] + reg1["Low"] + reg1["Close"]) / 3
+            vwap_today = float((typical * reg1["Volume"]).sum() / reg1["Volume"].sum())
 
     support_5m = resistance_5m = None
-    if m5 is not None and len(m5) >= 20:
-        recent = m5.tail(80)
+    if reg5 is not None and len(reg5) >= 20:
+        recent = reg5.tail(80)
         support_5m = float(recent["Low"].min())
         resistance_5m = float(recent["High"].max())
 
     # Classic floor pivots from the previous session.
-    ph, pl, pc = daily["High"].iloc[-2], daily["Low"].iloc[-2], close.iloc[-2]
-    pivot = (ph + pl + pc) / 3
-    r1, s1 = 2 * pivot - pl, 2 * pivot - ph
+    pr = prior.iloc[-1]
+    pivot = (pr["High"] + pr["Low"] + pr["Close"]) / 3
+    r1, s1 = 2 * pivot - pr["Low"], 2 * pivot - pr["High"]
 
     last15 = daily.tail(15)
     high_vol_level = last15.loc[last15["Volume"].idxmax(), "Close"]
     last10 = daily.tail(10)
     vwap_10d = (last10["Close"] * last10["Volume"]).sum() / last10["Volume"].sum()
 
+    close = daily["Close"]
     sma20 = close.rolling(20).mean().iloc[-1]
     sma50 = close.rolling(50).mean().iloc[-1] if len(close) >= 50 else np.nan
 
@@ -168,21 +316,29 @@ def compute_metrics(ticker: str, daily: pd.DataFrame, m5: pd.DataFrame, m1: pd.D
         "Price": price,
         "Day %": day_pct,
         "Rel Volume": rel_vol,
+        "RV Basis": basis,
         "1Min Vol": vol_1m,
         "Rel 1Min Vol": rel_1m,
         "5D %": five_d_pct,
         "RSI": rsi_wilder(close),
         "Off 20D High %": off_high_pct,
+        "PM Last": pm_last,
+        "PM %": pm_pct,
+        "PM Volume": pm_vol,
+        "PM Rel Vol": pm_rv,
+        "PM High": pm_high,
+        "PM Low": pm_low,
         "Support (5m)": support_5m,
         "Resistance (5m)": resistance_5m,
         "S1": s1,
         "Pivot": pivot,
         "R1": r1,
         "High Vol Level": high_vol_level,
-        "VWAP (today)": vwap_intraday,
+        "VWAP (today)": vwap_today,
         "VWAP (10D)": vwap_10d,
         "SMA 20": sma20,
         "SMA 50": sma50,
+        "_last_bar": last_bar,
     }
 
 
@@ -203,25 +359,155 @@ def fetch_one(ticker: str):
         metrics = compute_metrics(ticker, daily, m5, m1)
         if metrics is None:
             return None, {}, None, "Not enough price history (need 20+ daily bars)."
-        return metrics, load_fundamentals(ticker), daily, None
+        return metrics, load_fundamentals(ticker), to_et(daily), None
     except Exception as e:  # network / bad ticker
         return None, {}, None, str(e)
+
+
+def fetch_all(tickers: list) -> dict:
+    with ThreadPoolExecutor(max_workers=min(len(tickers), 6)) as pool:
+        fetched = list(pool.map(fetch_one, tickers))
+    rows, funds, dailies, errors = [], {}, {}, {}
+    for tkr, (m, f, d, err) in zip(tickers, fetched):
+        if m is None:
+            errors[tkr] = err
+        else:
+            rows.append(m)
+            funds[tkr] = f
+            dailies[tkr] = d
+    return {"rows": rows, "funds": funds, "dailies": dailies, "errors": errors,
+            "time": datetime.now(), "tickers": list(tickers)}
+
+
+# ----------------------------------------------------------------------------
+# Backtest of the bounce score (daily data)
+# ----------------------------------------------------------------------------
+def backtest(daily_by_ticker: dict, w: dict):
+    """Does a higher score precede better next-day / 5-day returns?
+    Returns (summary DataFrame, stats dict) or (None, reason)."""
+    frames = []
+    for tkr, d in daily_by_ticker.items():
+        if d is None or d.empty or len(d) < 60:
+            continue
+        c, h, v = d["Close"], d["High"], d["Volume"]
+        f = pd.DataFrame({
+            "Day %": c.pct_change() * 100,
+            "Rel Volume": v / v.rolling(20).mean().shift(1),
+            "Off 20D High %": (h.rolling(20).max() - c) / h.rolling(20).max() * 100,
+            "5D %": c.pct_change(5) * 100,
+            "fwd1": (c.shift(-1) / c - 1) * 100,
+            "fwd5": (c.shift(-5) / c - 1) * 100,
+        })
+        f["Ticker"] = tkr
+        frames.append(f.replace([np.inf, -np.inf], np.nan).dropna(subset=["Day %", "Rel Volume", "Off 20D High %", "5D %"]))
+    if not frames:
+        return None, "Not enough history to backtest."
+    allr = pd.concat(frames)
+    allr["score"] = bounce_score(allr, w)
+    allr = allr[allr["fwd1"].notna()]
+    if len(allr) < 100:
+        return None, "Not enough data points to backtest."
+
+    labels = ["Q1 (lowest scores)", "Q2", "Q3", "Q4", "Q5 (highest scores)"]
+    allr["bucket"] = pd.qcut(allr["score"].rank(method="first"), 5, labels=labels)
+
+    def summarize(g):
+        return pd.Series({
+            "Days": len(g),
+            "Avg next-day %": g["fwd1"].mean(),
+            "Win rate % (next day)": (g["fwd1"] > 0).mean() * 100,
+            "Avg 5-day %": g["fwd5"].mean(),
+        })
+
+    summary = allr.groupby("bucket", observed=True).apply(summarize, include_groups=False)
+    base = summarize(allr)
+    summary.loc["All days"] = base
+    summary.index.name = "Score bucket"
+    corr = allr["score"].rank().corr(allr["fwd1"].rank())
+    top = summary.loc[labels[-1], "Avg next-day %"]
+    return summary.reset_index(), {
+        "corr": corr, "top": top, "base": base["Avg next-day %"],
+        "n": len(allr), "tickers": sorted(allr["Ticker"].unique()),
+    }
+
+
+# ----------------------------------------------------------------------------
+# Alerts
+# ----------------------------------------------------------------------------
+def evaluate_alerts(df: pd.DataFrame, rules: dict) -> dict:
+    """Tickers where every enabled rule is true -> short description."""
+    if not any(v is not None for v in rules.values()):
+        return {}
+    hits = {}
+    for _, r in df.iterrows():
+        ok = True
+        if rules["rsi"] is not None:
+            ok &= bool(pd.notna(r["RSI"]) and r["RSI"] <= rules["rsi"])
+        if rules["relvol"] is not None:
+            ok &= bool(pd.notna(r["Rel Volume"]) and r["Rel Volume"] >= rules["relvol"])
+        if rules["drop"] is not None:
+            ok &= bool(pd.notna(r["Day %"]) and r["Day %"] <= rules["drop"])
+        if ok:
+            hits[r["Ticker"]] = (f"{r['Ticker']}: ${r['Price']:.2f}, day {r['Day %']:+.1f}%, "
+                                 f"RSI {r['RSI']:.0f}, rel vol {r['Rel Volume']:.1f}x")
+    return hits
+
+
+def send_ntfy(topic: str, title: str, message: str):
+    """Optional phone push via the free ntfy.sh service. Failures are ignored."""
+    topic = re.sub(r"[^A-Za-z0-9_-]", "", topic or "")
+    if not topic:
+        return
+    try:
+        requests.post(f"https://ntfy.sh/{topic}", data=message.encode("utf-8"),
+                      headers={"Title": title}, timeout=5)
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------------
+# Watchlist callbacks
+# ----------------------------------------------------------------------------
+def _save_watchlist():
+    name = st.session_state.get("wl_name", "").strip()[:40]
+    if name:
+        st.session_state["watchlists"][name] = parse_tickers(st.session_state["tickers_text"])[:MAX_TICKERS]
+
+
+def _load_watchlist():
+    name = st.session_state.get("wl_pick")
+    wl = st.session_state["watchlists"].get(name)
+    if wl:
+        st.session_state["tickers_text"] = ", ".join(wl)
+
+
+def _delete_watchlist():
+    name = st.session_state.get("wl_pick")
+    st.session_state["watchlists"].pop(name, None)
+    st.session_state.pop("wl_pick", None)
 
 
 # ----------------------------------------------------------------------------
 # Sidebar
 # ----------------------------------------------------------------------------
 st.title("📈 Intraday Stock Comparator")
-st.caption("Momentum, volume, key levels and fundamentals side by side. Educational use only, not financial advice.")
+st.caption("Momentum, same-time volume, pre-market activity, key levels and fundamentals side by side. "
+           "Educational use only, not financial advice.")
+
+st.session_state.setdefault("watchlists", {})
+if "tickers_text" not in st.session_state:
+    initial = parse_tickers(st.query_params.get("tickers", ""))[:MAX_TICKERS]
+    st.session_state["tickers_text"] = ", ".join(initial) or "NVDA, AMD, INTC"
 
 with st.sidebar:
     st.header("Settings")
-    tickers_input = st.text_input("Tickers (comma separated)", value="NVDA, AMD, INTC")
-    raw = [t.strip().upper() for t in tickers_input.replace(";", ",").split(",") if t.strip()]
-    tickers = list(dict.fromkeys(raw))  # de-duplicate, keep order
+    st.text_input("Tickers (comma separated)", key="tickers_text")
+    tickers = parse_tickers(st.session_state["tickers_text"])
     if len(tickers) > MAX_TICKERS:
         st.warning(f"Showing the first {MAX_TICKERS} tickers.")
         tickers = tickers[:MAX_TICKERS]
+    if tickers:
+        st.query_params["tickers"] = ",".join(tickers)  # bookmark the page to remember them
 
     with st.expander("Bounce score weights"):
         weights = {
@@ -232,6 +518,50 @@ with st.sidebar:
         }
         st.caption("A simple heuristic, not a prediction. Higher means heavier volume on a bigger pullback.")
 
+    with st.expander("Watchlists"):
+        st.text_input("Name", key="wl_name", placeholder="e.g. Semiconductors")
+        st.button("Save current tickers", key="wl_save", on_click=_save_watchlist, width="stretch")
+        wls = st.session_state["watchlists"]
+        if wls:
+            st.selectbox("Saved watchlists", list(wls), key="wl_pick")
+            c1, c2 = st.columns(2)
+            c1.button("Load", key="wl_load", on_click=_load_watchlist, width="stretch")
+            c2.button("Delete", key="wl_del", on_click=_delete_watchlist, width="stretch")
+            st.download_button("Export watchlists", json.dumps(wls, indent=2),
+                               file_name="watchlists.json", mime="application/json", width="stretch")
+        up = st.file_uploader("Import watchlists (.json)", type="json", key="wl_up")
+        if up is not None and st.session_state.get("wl_last_upload") != (up.name, up.size):
+            try:
+                data = json.load(up)
+                for k, v in (data or {}).items():
+                    if isinstance(v, list):
+                        st.session_state["watchlists"][str(k)[:40]] = parse_tickers(",".join(map(str, v)))[:MAX_TICKERS]
+            except Exception:
+                st.warning("Could not read that file.")
+            st.session_state["wl_last_upload"] = (up.name, up.size)
+        st.caption("Saved lists last for this browser session; use Export to keep them. "
+                   "Your current tickers are also stored in the page link, so a bookmark remembers them.")
+
+    with st.expander("Alerts"):
+        alerts_on = st.checkbox("Enable alerts", value=False)
+        use_rsi = st.checkbox("RSI at or below", value=True)
+        rsi_lim = st.number_input("RSI limit", 1, 99, 30, label_visibility="collapsed")
+        use_rv = st.checkbox("Relative volume at or above", value=True)
+        rv_lim = st.number_input("Rel volume limit", 0.5, 20.0, 1.5, 0.1, label_visibility="collapsed")
+        use_drop = st.checkbox("Day % at or below", value=False)
+        drop_lim = st.number_input("Day % limit", -50.0, 0.0, -3.0, 0.5, label_visibility="collapsed")
+        ntfy_topic = st.text_input("Phone alerts (ntfy topic, optional)", type="password")
+        st.caption("An alert fires when ALL ticked rules are true. Alerts only work while this page is open "
+                   "(turn on auto-refresh). For phone alerts, install the free ntfy app, subscribe to a "
+                   "hard-to-guess topic name, and type the same name here.")
+    alert_rules = {
+        "rsi": float(rsi_lim) if use_rsi else None,
+        "relvol": float(rv_lim) if use_rv else None,
+        "drop": float(drop_lim) if use_drop else None,
+    }
+
+    auto_refresh = st.checkbox("Auto-refresh every 60 seconds", value=False)
+
     analyze = st.button("🔍 Analyze", type="primary", width="stretch")
     if st.button("🔄 Force refresh", width="stretch"):
         st.cache_data.clear()
@@ -241,51 +571,18 @@ if not tickers:
     st.warning("Enter at least one ticker.")
     st.stop()
 
-# ----------------------------------------------------------------------------
-# Fetch (in parallel) and keep in session_state so results survive reruns
-# ----------------------------------------------------------------------------
 if analyze:
     with st.spinner(f"Fetching {len(tickers)} ticker(s)..."):
-        with ThreadPoolExecutor(max_workers=min(len(tickers), 6)) as pool:
-            fetched = list(pool.map(fetch_one, tickers))
+        st.session_state["analysis"] = fetch_all(tickers)
 
-    rows, funds, dailies, errors = [], {}, {}, {}
-    for tkr, (m, f, d, err) in zip(tickers, fetched):
-        if m is None:
-            errors[tkr] = err
-        else:
-            rows.append(m)
-            funds[tkr] = f
-            dailies[tkr] = d
-    st.session_state["analysis"] = {
-        "rows": rows, "funds": funds, "dailies": dailies,
-        "errors": errors, "time": datetime.now(),
-    }
-
-state = st.session_state.get("analysis")
-if not state:
+if not st.session_state.get("analysis"):
     st.info("Enter tickers on the left and click **Analyze**.")
     st.stop()
 
-for tkr, err in state["errors"].items():
-    st.warning(f"**{tkr}**: {err}")
-if not state["rows"]:
-    st.error("No data retrieved. Check the tickers and try again.")
-    st.stop()
 
-df = pd.DataFrame(state["rows"])
-df["Bounce Score"] = bounce_score(df, weights)
-df = df.sort_values("Bounce Score", ascending=False).reset_index(drop=True)
-df.insert(0, "Rank", df.index + 1)
-
-top = df.iloc[0]
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Top candidate", top["Ticker"], f"score {top['Bounce Score']:.1f}", delta_color="off")
-c2.metric("Price", f"${top['Price']:.2f}", f"{top['Day %']:+.2f}%")
-c3.metric("RSI (14)", f"{top['RSI']:.0f}" if pd.notna(top["RSI"]) else "n/a")
-c4.metric("Rel. volume", f"{top['Rel Volume']:.2f}x")
-
-
+# ----------------------------------------------------------------------------
+# Results (a fragment, so auto-refresh updates just this part of the page)
+# ----------------------------------------------------------------------------
 def style_main(d: pd.DataFrame):
     def pct_color(v):
         if pd.isna(v):
@@ -311,76 +608,192 @@ def style_main(d: pd.DataFrame):
     )
 
 
-tab_compare, tab_levels, tab_news, tab_charts = st.tabs(
-    ["📊 Comparison", "📍 Levels", "📰 News & fundamentals", "📈 Charts"]
-)
+def render_results():
+    state = st.session_state["analysis"]
+    if auto_refresh:  # fetches are cached for 60s, so this is cheap between ticks
+        state = fetch_all(state["tickers"])
+        st.session_state["analysis"] = state
 
-with tab_compare:
-    st.dataframe(
-        style_main(df[["Rank", "Ticker", "Price", "Day %", "Rel Volume", "1Min Vol",
-                       "Rel 1Min Vol", "5D %", "RSI", "Bounce Score"]]),
-        width="stretch", hide_index=True,
+    for tkr, err in state["errors"].items():
+        st.warning(f"**{tkr}**: {err}")
+    if not state["rows"]:
+        st.error("No data retrieved. Check the tickers and try again.")
+        return
+
+    df = pd.DataFrame(state["rows"])
+    df["Bounce Score"] = bounce_score(df, weights)
+    df = df.sort_values("Bounce Score", ascending=False).reset_index(drop=True)
+    df.insert(0, "Rank", df.index + 1)
+
+    # --- Market status and data freshness ---
+    now = datetime.now(ET)
+    session = market_session(now)
+    bars = df["_last_bar"].dropna()
+    if len(bars):
+        newest = bars.max()
+        age = (now - newest).total_seconds() / 60
+        msg = f"**{session}** · newest price bar {newest:%a %H:%M} ET ({fmt_age(age)})"
+        if session in ("Pre-market", "Open", "After-hours") and age > 20:
+            st.warning(msg + ". Data looks stale: the market may be closed (holiday or early close) "
+                       "or Yahoo is delayed.")
+        elif session.startswith("Closed"):
+            st.info(msg + ". Market is closed, so this shows the most recent session.")
+        else:
+            st.success(msg)
+    else:
+        st.info(f"**{session}** · no intraday bars were returned, so prices come from daily data.")
+
+    # --- Alerts ---
+    if alerts_on:
+        hits = evaluate_alerts(df, alert_rules)
+        previous = st.session_state.get("alerted", set())
+        for tkr, text in hits.items():
+            st.warning(f"🔔 **Alert** {text}")
+            if tkr not in previous:
+                st.toast(f"Alert: {text}", icon="🔔")
+                send_ntfy(ntfy_topic, f"Stock alert {tkr}", text)
+        st.session_state["alerted"] = set(hits)
+
+    top = df.iloc[0]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Top candidate", top["Ticker"], f"score {top['Bounce Score']:.1f}", delta_color="off")
+    c2.metric("Price", f"${top['Price']:.2f}", f"{top['Day %']:+.2f}%")
+    c3.metric("RSI (14)", f"{top['RSI']:.0f}" if pd.notna(top["RSI"]) else "n/a")
+    c4.metric("Rel. volume", f"{top['Rel Volume']:.2f}x", top["RV Basis"], delta_color="off")
+
+    tab_compare, tab_pre, tab_levels, tab_news, tab_charts, tab_bt = st.tabs(
+        ["📊 Comparison", "🌅 Pre-market", "📍 Levels", "📰 News & fundamentals", "📈 Charts", "🧪 Backtest"]
     )
-    st.caption("RSI shading: green ≤ 30 (oversold), red ≥ 70 (overbought). "
-               "Today's volume is partial while the market is open, so Rel Volume reads low early in the day.")
 
-with tab_levels:
-    lv = df[["Ticker", "Price", "Support (5m)", "Resistance (5m)", "S1", "Pivot", "R1",
-             "SMA 20", "SMA 50", "VWAP (today)", "VWAP (10D)", "High Vol Level"]]
-    st.dataframe(lv.style.format({c: "{:.2f}" for c in lv.columns if c != "Ticker"}, na_rep="N/A"),
-                 width="stretch", hide_index=True)
+    with tab_compare:
+        st.dataframe(
+            style_main(df[["Rank", "Ticker", "Price", "Day %", "Rel Volume", "RV Basis", "1Min Vol",
+                           "Rel 1Min Vol", "5D %", "RSI", "Bounce Score"]]),
+            width="stretch", hide_index=True,
+        )
+        st.caption("Rel Volume compares volume so far today with the average at the same time of day over the "
+                   "last 20 sessions ('Same-time'). Before the open it uses pre-market volume, and falls back "
+                   "to full-day volume only if intraday data is missing. RSI shading: green ≤ 30, red ≥ 70.")
 
-with tab_news:
-    f_rows = []
-    for tkr in df["Ticker"]:
-        f = state["funds"].get(tkr, {})
-        f_rows.append({
-            "Ticker": tkr,
-            "Sector": f.get("Sector"),
-            "Earnings Date": f.get("Earnings Date"),
-            "Short Interest %": f.get("Short Interest %"),
-            "Put/Call (nearest exp.)": f.get("Put/Call (nearest exp.)"),
-            "Headlines": f.get("Headlines"),
-            "Yahoo": f"https://finance.yahoo.com/quote/{tkr}/news",
-            "Google": f"https://www.google.com/search?q={tkr}+stock+news&tbm=nws",
-        })
-    st.dataframe(
-        pd.DataFrame(f_rows).fillna("N/A"),
-        column_config={
-            "Yahoo": st.column_config.LinkColumn("Yahoo", display_text="Open"),
-            "Google": st.column_config.LinkColumn("Google", display_text="Open"),
-            "Headlines": st.column_config.TextColumn("Headlines", width="large"),
-        },
-        width="stretch", hide_index=True,
-    )
-    st.caption("Shown as N/A when Yahoo has no current data for that field.")
+    with tab_pre:
+        pm = df[["Ticker", "PM Last", "PM %", "PM Volume", "PM Rel Vol", "PM High", "PM Low"]]
+        if pm["PM Last"].isna().all():
+            st.info("No pre-market bars were found for the latest session. Yahoo's pre-market data is "
+                    "often thin or missing for less-traded stocks.")
+        st.dataframe(
+            pm.style.format({"PM Last": "{:.2f}", "PM %": "{:+.2f}", "PM Volume": "{:,.0f}",
+                             "PM Rel Vol": "{:.2f}", "PM High": "{:.2f}", "PM Low": "{:.2f}"}, na_rep="N/A"),
+            width="stretch", hide_index=True,
+        )
+        st.caption("Pre-market is 4:00-9:30 ET on the latest session, measured against the previous close. "
+                   "PM Rel Vol compares with the average pre-market volume at the same time on prior days. "
+                   "Pre-market volumes are small, so these ratios jump around.")
 
-with tab_charts:
-    pick = st.selectbox("Ticker", df["Ticker"].tolist())
-    d = state["dailies"][pick].tail(90)
-    row = df[df["Ticker"] == pick].iloc[0]
+    with tab_levels:
+        lv = df[["Ticker", "Price", "Support (5m)", "Resistance (5m)", "S1", "Pivot", "R1",
+                 "SMA 20", "SMA 50", "VWAP (today)", "VWAP (10D)", "High Vol Level"]]
+        st.dataframe(lv.style.format({c: "{:.2f}" for c in lv.columns if c != "Ticker"}, na_rep="N/A"),
+                     width="stretch", hide_index=True)
 
-    fig = go.Figure(go.Candlestick(x=d.index, open=d["Open"], high=d["High"], low=d["Low"],
-                                   close=d["Close"], name=pick))
-    full = state["dailies"][pick]["Close"]
-    fig.add_trace(go.Scatter(x=d.index, y=full.rolling(20).mean().loc[d.index], name="SMA 20", line=dict(width=1.5)))
-    if len(full) >= 50:
-        fig.add_trace(go.Scatter(x=d.index, y=full.rolling(50).mean().loc[d.index], name="SMA 50", line=dict(width=1.5)))
-    for label, val in [("S1", row["S1"]), ("Pivot", row["Pivot"]), ("R1", row["R1"])]:
-        fig.add_hline(y=val, line_dash="dot", opacity=0.6, annotation_text=label, annotation_position="right")
-    fig.update_layout(height=480, xaxis_rangeslider_visible=False, margin=dict(l=0, r=0, t=30, b=0),
-                      title=f"{pick} - daily with SMAs and pivot levels")
-    st.plotly_chart(fig, width="stretch")
+    with tab_news:
+        f_rows = []
+        for tkr in df["Ticker"]:
+            f = state["funds"].get(tkr, {})
+            f_rows.append({
+                "Ticker": tkr,
+                "Sector": f.get("Sector"),
+                "Earnings Date": f.get("Earnings Date"),
+                "Short Interest %": f.get("Short Interest %"),
+                "Put/Call (nearest exp.)": f.get("Put/Call (nearest exp.)"),
+                "Headlines": f.get("Headlines"),
+                "Yahoo": f"https://finance.yahoo.com/quote/{tkr}/news",
+                "Google": f"https://www.google.com/search?q={tkr}+stock+news&tbm=nws",
+            })
+        st.dataframe(
+            pd.DataFrame(f_rows).fillna("N/A"),
+            column_config={
+                "Yahoo": st.column_config.LinkColumn("Yahoo", display_text="Open"),
+                "Google": st.column_config.LinkColumn("Google", display_text="Open"),
+                "Headlines": st.column_config.TextColumn("Headlines", width="large"),
+            },
+            width="stretch", hide_index=True,
+        )
+        st.caption("Shown as N/A when Yahoo has no current data for that field. "
+                   "Earnings dates within a few days can swamp technical signals.")
 
-    if len(df) > 1:
-        rebased = pd.DataFrame({t: state["dailies"][t]["Close"] for t in df["Ticker"]}).dropna()
-        rebased = rebased.tail(60)
-        rebased = rebased / rebased.iloc[0] * 100
-        cmp_fig = go.Figure([go.Scatter(x=rebased.index, y=rebased[c], name=c) for c in rebased.columns])
-        cmp_fig.update_layout(height=360, margin=dict(l=0, r=0, t=30, b=0),
-                              title="Relative performance, last 60 sessions (start = 100)")
-        st.plotly_chart(cmp_fig, width="stretch")
+    with tab_charts:
+        pick = st.selectbox("Ticker", df["Ticker"].tolist())
+        d = state["dailies"][pick].tail(90)
+        row = df[df["Ticker"] == pick].iloc[0]
 
-st.download_button("⬇️ Download results (CSV)", df.to_csv(index=False).encode(),
-                   file_name=f"comparison_{state['time']:%Y%m%d_%H%M}.csv", mime="text/csv")
-st.caption(f"Data as of {state['time']:%Y-%m-%d %H:%M}. Prices from Yahoo Finance may be delayed.")
+        fig = go.Figure(go.Candlestick(x=d.index, open=d["Open"], high=d["High"], low=d["Low"],
+                                       close=d["Close"], name=pick))
+        full = state["dailies"][pick]["Close"]
+        fig.add_trace(go.Scatter(x=d.index, y=full.rolling(20).mean().loc[d.index], name="SMA 20", line=dict(width=1.5)))
+        if len(full) >= 50:
+            fig.add_trace(go.Scatter(x=d.index, y=full.rolling(50).mean().loc[d.index], name="SMA 50", line=dict(width=1.5)))
+        for label, val in [("S1", row["S1"]), ("Pivot", row["Pivot"]), ("R1", row["R1"])]:
+            fig.add_hline(y=val, line_dash="dot", opacity=0.6, annotation_text=label, annotation_position="right")
+        fig.update_layout(height=480, xaxis_rangeslider_visible=False, margin=dict(l=0, r=0, t=30, b=0),
+                          title=f"{pick} - daily with SMAs and pivot levels")
+        st.plotly_chart(fig, width="stretch")
+
+        if len(df) > 1:
+            rebased = pd.DataFrame({t: state["dailies"][t]["Close"] for t in df["Ticker"]}).dropna().tail(60)
+            rebased = rebased / rebased.iloc[0] * 100
+            cmp_fig = go.Figure([go.Scatter(x=rebased.index, y=rebased[c], name=c) for c in rebased.columns])
+            cmp_fig.update_layout(height=360, margin=dict(l=0, r=0, t=30, b=0),
+                                  title="Relative performance, last 60 sessions (start = 100)")
+            st.plotly_chart(cmp_fig, width="stretch")
+
+    with tab_bt:
+        st.write("Does a higher bounce score actually come before better returns? This replays the score on "
+                 "two years of daily history for the tickers above (using your current weights) and compares "
+                 "what happened over the next day and the next five days.")
+        if st.button("Run backtest", key="bt_run"):
+            with st.spinner("Loading two years of history..."):
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    longs = dict(zip(df["Ticker"], pool.map(
+                        lambda t: to_et(_safe(load_long_daily, t)), df["Ticker"])))
+            summary, stats = backtest(longs, weights)
+            st.session_state["bt"] = {"summary": summary, "stats": stats, "weights": dict(weights)}
+        bt = st.session_state.get("bt")
+        if bt:
+            if bt["summary"] is None:
+                st.warning(bt["stats"])
+            else:
+                s, stt = bt["summary"], bt["stats"]
+                if bt["weights"] != dict(weights):
+                    st.caption("⚠️ Weights changed since this backtest ran. Run it again to update.")
+                st.dataframe(
+                    s.style.format({"Days": "{:,.0f}", "Avg next-day %": "{:+.3f}",
+                                    "Win rate % (next day)": "{:.1f}", "Avg 5-day %": "{:+.3f}"}),
+                    width="stretch", hide_index=True)
+                bar = go.Figure(go.Bar(x=s["Score bucket"][:-1], y=s["Avg next-day %"][:-1]))
+                bar.add_hline(y=stt["base"], line_dash="dot", annotation_text="all days")
+                bar.update_layout(height=320, margin=dict(l=0, r=0, t=30, b=0),
+                                  title="Average next-day return by score bucket (%)")
+                st.plotly_chart(bar, width="stretch")
+                st.write(
+                    f"Top-fifth score days averaged **{stt['top']:+.2f}%** the next day vs "
+                    f"**{stt['base']:+.2f}%** across all days ({stt['n']:,} ticker-days, "
+                    f"{', '.join(stt['tickers'])}). Rank correlation between score and next-day return: "
+                    f"**{stt['corr']:+.3f}** (near 0 means little relationship).")
+                st.caption("Read with care: this is in-sample on a few tickers, ignores trading costs and "
+                           "slippage, enters at the close of the signal day, and uses full-day volume (the live "
+                           "score uses same-time volume). Small differences are usually noise.")
+
+    st.download_button("⬇️ Download results (CSV)",
+                       df.drop(columns=[c for c in df.columns if c.startswith("_")]).to_csv(index=False).encode(),
+                       file_name=f"comparison_{state['time']:%Y%m%d_%H%M}.csv", mime="text/csv")
+    st.caption(f"Data fetched {state['time']:%Y-%m-%d %H:%M}. Prices from Yahoo Finance may be delayed.")
+
+
+def _safe(fn, *args):
+    try:
+        return fn(*args)
+    except Exception:
+        return None
+
+
+st.fragment(run_every=60 if auto_refresh else None)(render_results)()
