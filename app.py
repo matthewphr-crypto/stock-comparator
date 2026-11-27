@@ -37,6 +37,13 @@ def parse_tickers(text: str) -> list:
     return list(dict.fromkeys(t for t in raw if TICKER_RE.match(t)))
 
 
+def _safe(fn, *args):
+    try:
+        return fn(*args)
+    except Exception:
+        return None
+
+
 def to_et(df):
     """Clean a price frame and put its index in US/Eastern time."""
     if df is None or df.empty:
@@ -96,6 +103,18 @@ def load_prices(ticker: str):
     m5 = t.history(period="1mo", interval="5m", prepost=True)
     m1 = t.history(period="2d", interval="1m", prepost=True)
     return daily, m5, m1
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_quote(ticker: str) -> dict:
+    """Yahoo's own quote fields: market state and pre-market price. A second
+    source for when the minute bars lag."""
+    try:
+        info = yf.Ticker(ticker).info or {}
+    except Exception:
+        return {}
+    keys = ["marketState", "preMarketPrice", "preMarketTime", "regularMarketPreviousClose"]
+    return {k: info.get(k) for k in keys}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -253,18 +272,33 @@ def compute_metrics(ticker: str, daily, m5, m1, now=None):
     rv_tod = same_time_rel_volume(complete_bars(reg5, 5, now), latest)
 
     # --- Pre-market (latest date) -----------------------------------------
+    # Price/volume come from 1-minute bars (fresher; Yahoo posts 5-minute bars late),
+    # falling back to 5-minute bars. Relative volume needs the 5-minute history.
     pm_last = pm_pct = pm_vol = pm_high = pm_low = np.nan
     pm_rv = np.nan
+    pm_date = None
+    today_pre = None
+    if has_m1:
+        pm1 = m1[(np.array(m1.index.date) == latest)
+                 & (minutes_of_day(m1.index) >= PRE_START) & (minutes_of_day(m1.index) < REG_START)]
+        if not pm1.empty:
+            today_pre = pm1
     pre_c = complete_bars(pre5, 5, now)
+    if today_pre is None and pre_c is not None and not pre_c.empty:
+        p5 = pre_c[np.array(pre_c.index.date) == latest]
+        if not p5.empty:
+            today_pre = p5
+    if today_pre is not None:
+        pm_date = latest
+        pm_last = float(today_pre["Close"].iloc[-1])
+        pm_pct = (pm_last - prev_close) / prev_close * 100
+        pm_vol = float(today_pre["Volume"].sum())
+        if pm_vol == 0:  # Yahoo often reports 0 volume for extended-hours bars
+            pm_vol = np.nan
+        pm_high = float(today_pre["High"].max())
+        pm_low = float(today_pre["Low"].min())
     if pre_c is not None and not pre_c.empty:
-        today_pre = pre_c[np.array(pre_c.index.date) == latest]
-        if not today_pre.empty:
-            pm_last = float(today_pre["Close"].iloc[-1])
-            pm_pct = (pm_last - prev_close) / prev_close * 100
-            pm_vol = float(today_pre["Volume"].sum())
-            pm_high = float(today_pre["High"].max())
-            pm_low = float(today_pre["Low"].min())
-            pm_rv = same_time_rel_volume(pre_c, latest)
+        pm_rv = same_time_rel_volume(pre_c, latest)
 
     if pd.notna(rv_tod):
         rel_vol, basis = rv_tod, "Same-time"
@@ -322,6 +356,9 @@ def compute_metrics(ticker: str, daily, m5, m1, now=None):
         "5D %": five_d_pct,
         "RSI": rsi_wilder(close),
         "Off 20D High %": off_high_pct,
+        "PM Date": pm_date,
+        "PM Source": "Bars" if pm_date else None,
+        "Market State": None,
         "PM Last": pm_last,
         "PM %": pm_pct,
         "PM Volume": pm_vol,
@@ -339,7 +376,36 @@ def compute_metrics(ticker: str, daily, m5, m1, now=None):
         "SMA 20": sma20,
         "SMA 50": sma50,
         "_last_bar": last_bar,
+        "_d_last": daily.index[-1],
+        "_m5_last": m5.index[-1] if has_m5 else None,
+        "_m1_n": len(m1) if has_m1 else 0,
+        "_m1_last": m1.index[-1] if has_m1 else None,
+        "_q_pre_price": None,
+        "_q_pre_time": None,
+        "_latest": latest,
     }
+
+
+def apply_quote(m: dict, q: dict, now) -> dict:
+    """Merge Yahoo's quote fields: market state, and a pre-market price when the
+    minute bars have nothing for today."""
+    m["Market State"] = q.get("marketState")
+    pp, pt, pc = q.get("preMarketPrice"), q.get("preMarketTime"), q.get("regularMarketPreviousClose")
+    try:
+        if pp and pt:
+            ptime = datetime.fromtimestamp(float(pt), ET)
+            m["_q_pre_price"] = float(pp)
+            m["_q_pre_time"] = f"{ptime:%a %H:%M} ET"
+            if ptime.date() == now.date() and pc and (m["PM Date"] is None or m["PM Date"] < ptime.date()):
+                m["PM Last"] = float(pp)
+                m["PM %"] = (float(pp) - float(pc)) / float(pc) * 100
+                m["PM Date"] = ptime.date()
+                m["PM Source"] = "Yahoo quote"
+                for k in ("PM Volume", "PM Rel Vol", "PM High", "PM Low"):
+                    m[k] = np.nan  # the old bars are from an earlier session; don't mix them in
+    except Exception:
+        pass
+    return m
 
 
 def bounce_score(df: pd.DataFrame, w: dict) -> pd.Series:
@@ -359,6 +425,7 @@ def fetch_one(ticker: str):
         metrics = compute_metrics(ticker, daily, m5, m1)
         if metrics is None:
             return None, {}, None, "Not enough price history (need 20+ daily bars)."
+        metrics = apply_quote(metrics, _safe(load_quote, ticker) or {}, datetime.now(ET))
         return metrics, load_fundamentals(ticker), to_et(daily), None
     except Exception as e:  # network / bad ticker
         return None, {}, None, str(e)
@@ -376,7 +443,7 @@ def fetch_all(tickers: list) -> dict:
             funds[tkr] = f
             dailies[tkr] = d
     return {"rows": rows, "funds": funds, "dailies": dailies, "errors": errors,
-            "time": datetime.now(), "tickers": list(tickers)}
+            "time": datetime.now(ET), "tickers": list(tickers)}
 
 
 # ----------------------------------------------------------------------------
@@ -627,13 +694,23 @@ def render_results():
 
     # --- Market status and data freshness ---
     now = datetime.now(ET)
-    session = market_session(now)
+    states = df["Market State"].dropna()
+    yahoo_state = states.mode().iloc[0] if len(states) else None
+    session = {"PRE": "Pre-market", "REGULAR": "Open", "POST": "After-hours", "POSTPOST": "After-hours",
+               "PREPRE": "Closed", "CLOSED": "Closed"}.get(yahoo_state) or market_session(now)
     bars = df["_last_bar"].dropna()
     if len(bars):
         newest = bars.max()
         age = (now - newest).total_seconds() / 60
         msg = f"**{session}** · newest price bar {newest:%a %H:%M} ET ({fmt_age(age)})"
-        if session in ("Pre-market", "Open", "After-hours") and age > 20:
+        today_et = now.date()
+        no_today = now.weekday() < 5 and df["_latest"].max() < today_et
+        if session in ("Pre-market", "Open", "After-hours") and no_today:
+            st.warning(msg + f". Yahoo has no bars for today ({today_et:%b %d}) yet, so everything below "
+                       f"is from the last session ({df['_latest'].max():%b %d}). Pre-market data often "
+                       "appears several minutes after 4:00 ET, and thinly traded stocks may have none until "
+                       "later. Click Force refresh in a few minutes. If today is a market holiday, this is expected.")
+        elif session in ("Pre-market", "Open", "After-hours") and age > 20:
             st.warning(msg + ". Data looks stale: the market may be closed (holiday or early close) "
                        "or Yahoo is delayed.")
         elif session.startswith("Closed"):
@@ -676,10 +753,11 @@ def render_results():
                    "to full-day volume only if intraday data is missing. RSI shading: green ≤ 30, red ≥ 70.")
 
     with tab_pre:
-        pm = df[["Ticker", "PM Last", "PM %", "PM Volume", "PM Rel Vol", "PM High", "PM Low"]]
+        pm = df[["Ticker", "PM Date", "PM Source", "PM Last", "PM %", "PM Volume", "PM Rel Vol", "PM High", "PM Low"]].copy()
+        pm["PM Date"] = pm["PM Date"].map(lambda d: f"{d:%b %d}" if pd.notna(d) else None)
         if pm["PM Last"].isna().all():
             st.info("No pre-market bars were found for the latest session. Yahoo's pre-market data is "
-                    "often thin or missing for less-traded stocks.")
+                    "often thin or missing for less-traded stocks, and early in the morning it can lag.")
         st.dataframe(
             pm.style.format({"PM Last": "{:.2f}", "PM %": "{:+.2f}", "PM Volume": "{:,.0f}",
                              "PM Rel Vol": "{:.2f}", "PM High": "{:.2f}", "PM Low": "{:.2f}"}, na_rep="N/A"),
@@ -783,17 +861,19 @@ def render_results():
                            "slippage, enters at the close of the signal day, and uses full-day volume (the live "
                            "score uses same-time volume). Small differences are usually noise.")
 
+    with st.expander("Data diagnostics (what Yahoo returned)"):
+        dg = pd.DataFrame(state["rows"])[["Ticker", "_d_last", "_m5_last", "_m1_n", "_m1_last",
+                                          "Market State", "_q_pre_price", "_q_pre_time"]]
+        dg.columns = ["Ticker", "Newest daily bar", "Newest 5m bar", "1m bars returned", "Newest 1m bar",
+                      "Yahoo market state", "Yahoo pre-mkt price", "Yahoo pre-mkt time"]
+        st.dataframe(dg.astype(str), width="stretch", hide_index=True)
+        st.caption("If 'Newest 1m bar' is old while the market is open, Yahoo isn't sending minute bars "
+                   "right now. Send a screenshot of this table if something looks wrong.")
+
     st.download_button("⬇️ Download results (CSV)",
                        df.drop(columns=[c for c in df.columns if c.startswith("_")]).to_csv(index=False).encode(),
                        file_name=f"comparison_{state['time']:%Y%m%d_%H%M}.csv", mime="text/csv")
-    st.caption(f"Data fetched {state['time']:%Y-%m-%d %H:%M}. Prices from Yahoo Finance may be delayed.")
-
-
-def _safe(fn, *args):
-    try:
-        return fn(*args)
-    except Exception:
-        return None
+    st.caption(f"Data fetched {state['time']:%Y-%m-%d %H:%M} ET. Prices from Yahoo Finance may be delayed.")
 
 
 st.fragment(run_every=60 if auto_refresh else None)(render_results)()
